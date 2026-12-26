@@ -36,6 +36,7 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import outcome_eval
@@ -44,6 +45,7 @@ WORKSPACE = Path(__file__).resolve().parents[2]
 SOLOMON = WORKSPACE / "solomon"
 DEFAULT_SKILLS_DIR = WORKSPACE / "hfs-development-kit" / "skills"
 HEADLESS_MODEL = "claude-haiku-4-5"
+HEADLESS_PARALLEL = 4  # headless cases run at once
 
 sys.path.insert(0, str(SOLOMON))
 
@@ -103,8 +105,18 @@ def run_case_headless(case: dict, index: str) -> str | None:
         "task? If none clearly applies, answer NONE. "
         "Answer with exactly the skill name or NONE - no other text."
     )
+    # A lean CLI: the question is answered from the index in the prompt, so the
+    # user's plugins, hooks, MCP servers and tools add startup time and nothing
+    # else. Same flags outcome_eval.py already uses for its headless runs.
     r = subprocess.run(
-        ["claude", "-p", prompt, "--model", HEADLESS_MODEL],
+        ["claude", "-p", prompt, "--model", HEADLESS_MODEL,
+         "--tools", "",
+         "--strict-mcp-config",
+         "--setting-sources", "project,local",
+         "--no-session-persistence"],
+        # Closed stdin: run without a terminal, the CLI otherwise waits 3 s per
+        # call for piped input that is never coming.
+        stdin=subprocess.DEVNULL,
         capture_output=True, text=True, timeout=120,
     )
     if r.returncode != 0:
@@ -133,9 +145,16 @@ def run_case_static(case: dict) -> str | None:
 def evaluate(cases: list[dict], index: str, runner: str) -> dict:
     tp = fp = fn = tn = 0
     rows = []
-    for case in cases:
-        got = (run_case_headless(case, index) if runner == "headless"
-               else run_case_static(case))
+    if runner == "headless":
+        # Each case is an independent CLI process that spends its time waiting
+        # on the API, so a few at once cut wall time without loading the
+        # machine. map() returns results in case order, so the report is the
+        # same as a serial run, and a failed case still stops the run.
+        with ThreadPoolExecutor(max_workers=HEADLESS_PARALLEL) as pool:
+            answers = list(pool.map(lambda c: run_case_headless(c, index), cases))
+    else:
+        answers = [run_case_static(case) for case in cases]
+    for case, got in zip(cases, answers):
         expected = case["expected_skill"]
         if case["should_trigger"]:
             hit = got is not None and (expected is None or got == expected)
